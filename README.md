@@ -542,6 +542,8 @@ https://github.com/sevdeturker00-byte/assignment5/actions/runs/46141109108/job/1
 ```bash
 docker build -t tasks-api .
 docker images tasks-api --format "table {{.Repository}}\t{{.Tag}}\t{{.Size}}"
+# REPOSITORY   TAG       SIZE
+# tasks-api    latest    426MB
 
 docker volume create tasksdata
 CID=$(docker run -d --rm -p 8000:8000 -v tasksdata:/data tasks-api)
@@ -562,11 +564,11 @@ curl -s -X POST http://localhost:8000/auth/register \
 
 - **Non-root user:** Runs as `USER deno` (not `root`), and `deno install` / `deno cache`
   also run as `USER deno` so `/deno-dir` stays writable for `Deno.openKv()`.
-- **Image size & reduction:** Excluded `ui/`, `tests/`, `scripts/`, `.git/`, and local
-  databases via `.dockerignore` and cached `deno.json` + `deno.lock` before `src/` so
-  rebuilds reuse the dependency layer. Switching the base image from Debian-based
-  `denoland/deno:2.6.3` to `denoland/deno:alpine-2.6.3` (or `distroless`) would shrink the
-  final image further.
+- **Image size & reduction:** Final image size is **426 MB** (`tasks-api:latest`).
+  Excluded `ui/`, `tests/`, `scripts/`, `.git/`, and local databases via `.dockerignore`
+  and cached `deno.json` + `deno.lock` before `src/` so rebuilds reuse the dependency
+  layer. Switching the base image from Debian-based `denoland/deno:2.6.3` to
+  `denoland/deno:alpine-2.6.3` (or `distroless`) would shrink the final image further.
 - **Permission flags in `CMD`:**
   - `--allow-net`: listen on HTTP/WebSocket port `8000` (and connect to Turso if
     configured).
