@@ -568,11 +568,48 @@ Added `.github/workflows/ci.yml` running `deno fmt --check`, `deno lint`,
 
 ### Bonus 19: Deploy
 
-`src/db.ts` and `src/config.ts` support hosted libSQL (Turso) via `DATABASE_URL` +
-`DATABASE_AUTH_TOKEN`, ready for Deno Deploy without changing code.
+- **Public URL:** https://assignment5-n2mo.onrender.com
+- **Health endpoint:** https://assignment5-n2mo.onrender.com/health
+- **OpenAPI Docs:** https://assignment5-n2mo.onrender.com/docs
 
-_(Pending Turso + Deno Deploy setup — public `/health` URL and deployment log will be
-added here.)_
+**Platform note & deployment steps:** Deno Deploy closed new organization signups ("New
+signups are closed — winding down in April 2027"), so as approved by the instructor I
+deployed the containerized API on **Render** (Docker Web Service, Frankfurt EU Central)
+connected to a hosted **Turso** libSQL database (`aws-eu-central-1`):
+
+1. Created a free Turso database (`tasks-api`) and generated a read/write auth token.
+2. Configured `DATABASE_URL`, `DATABASE_AUTH_TOKEN`, `JWT_SECRET`, and
+   `APP_ENV=production` strictly as secret environment variables in the Render dashboard
+   (never committed to Git).
+3. Hardened `Dockerfile` so `deno install` and `deno cache` run as `USER deno` (preventing
+   root-owned `/deno-dir` permission issues for `Deno.openKv()`) and bound `Deno.serve` to
+   `0.0.0.0` on Render's injected `PORT`.
+4. Connected `sevdeturker00-byte/assignment5` on Render and deployed — Drizzle Kit
+   migrations ran automatically against Turso on startup.
+
+Real `curl` commands and outputs against the live deployment:
+
+```bash
+curl -s https://assignment5-n2mo.onrender.com/health
+# {"ok":true}
+
+curl -s https://assignment5-n2mo.onrender.com/readyz
+# {"ready":true}
+
+curl -s -X POST https://assignment5-n2mo.onrender.com/auth/register \
+  -H 'content-type: application/json' \
+  -d '{"email":"deploy-demo@example.com","password":"password123"}'
+# {"id":1,"email":"deploy-demo@example.com","role":"user"}
+
+curl -s -X POST https://assignment5-n2mo.onrender.com/auth/login \
+  -H 'content-type: application/json' \
+  -d '{"email":"deploy-demo@example.com","password":"password123"}'
+# {"token":"eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoidXNlciIsInN1YiI6IjEiLCJpYXQiOjE3OTU4NjU4MDgsImV4cCI6MTc5NTg2OTQwOH0.MCfoQRQJ6F6qhlM_i4qew0ojGxff2Z8dStQoFG3-RF8"}
+
+curl -s https://assignment5-n2mo.onrender.com/api/tasks \
+  -H "Authorization: Bearer $TOKEN"
+# {"items":[{"id":1,"userId":1,"title":"Welcome to your Tasks API!","description":"Your account is ready. Try updating, filtering, or completing this task.","category":"personal","status":"todo","priority":"low","dueDate":null,"deletedAt":null,"attachment":null,"attachmentType":null,"createdAt":1795865808}],"page":1,"limit":20,"total":1}
+```
 
 ### Bonus 20: Git repository
 
