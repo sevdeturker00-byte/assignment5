@@ -2,16 +2,16 @@ FROM denoland/deno:2.6.3
 
 WORKDIR /app
 
+RUN mkdir -p /data /app/uploads /deno-dir && chown -R deno:deno /app /data /deno-dir
+USER deno
+
 # Cache dependencies before copying application source so code edits reuse this layer.
-COPY deno.json deno.lock* ./
+COPY --chown=deno:deno deno.json deno.lock* ./
 RUN deno install
 
-COPY drizzle ./drizzle
-COPY src ./src
+COPY --chown=deno:deno drizzle ./drizzle
+COPY --chown=deno:deno src ./src
 RUN deno cache src/main.ts
-
-RUN mkdir -p /data /app/uploads && chown -R deno:deno /data /app/uploads
-USER deno
 
 ENV DATABASE_URL=file:/data/tasks.db
 ENV PORT=8000

@@ -27,4 +27,7 @@ Deno.cron("purge old done tasks", "0 3 * * *", async () => {
   console.log(JSON.stringify({ job: "purge", removed }));
 });
 
-Deno.serve({ port: config.PORT }, createApp(db, { config, kv }).fetch);
+Deno.serve(
+  { port: config.PORT, hostname: "0.0.0.0" },
+  createApp(db, { config, kv }).fetch,
+);
