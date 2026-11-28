@@ -16,3 +16,42 @@ jobs:
       - run: deno lint
       - run: deno task check
       - run: deno task test
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Docker image and show size
+        run: |
+          docker build -t tasks-api .
+          docker images tasks-api --format "table {{.Repository}}\t{{.Tag}}\t{{.Size}}"
+      - name: Verify volume persistence across container restart
+        run: |
+          docker volume create tasksdata
+          CID=$(docker run -d --rm -p 8000:8000 -v tasksdata:/data tasks-api)
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:8000/health; then echo ""; break; fi
+            sleep 0.5
+          done
+          echo "=== First register (expect 201) ==="
+          CODE1=$(curl -s -o /tmp/r1.json -w "%{http_code}" -X POST http://localhost:8000/auth/register \
+            -H 'content-type: application/json' \
+            -d '{"email":"docker@example.com","password":"password123"}')
+          cat /tmp/r1.json; echo ""
+          echo "HTTP $CODE1"
+          test "$CODE1" = "201"
+          docker stop "$CID"
+          CID2=$(docker run -d --rm -p 8000:8000 -v tasksdata:/data tasks-api)
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:8000/health; then echo ""; break; fi
+            sleep 0.5
+          done
+          echo "=== Second register after restart (expect 409) ==="
+          CODE2=$(curl -s -o /tmp/r2.json -w "%{http_code}" -X POST http://localhost:8000/auth/register \
+            -H 'content-type: application/json' \
+            -d '{"email":"docker@example.com","password":"password123"}')
+          cat /tmp/r2.json; echo ""
+          echo "HTTP $CODE2"
+          test "$CODE2" = "409"
+          docker stop "$CID2"
+          docker volume rm tasksdata
