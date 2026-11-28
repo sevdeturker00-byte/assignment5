@@ -532,23 +532,52 @@ Implemented `TaskCache` (`src/cache.ts`) backed by `Deno.openKv()` (opened once 
 ### Bonus 17: Docker
 
 Added `Dockerfile` (non-root `USER deno`, dependency layer cached via
-`COPY deno.json deno.lock*` + `RUN deno install` before copying `src/`, persistent `/data`
-volume, minimal `.dockerignore`).
+`COPY --chown=deno:deno deno.json deno.lock*` + `RUN deno install` before copying `src/`,
+persistent `/data` volume) and `.dockerignore` (excluding `.git`, `.github`, `ui`,
+`tests`, `scripts`, `*.db*`, `.env*`, `uploads`, `node_modules`).
 
-Permission flags used in `CMD`:
+Commands executed and verified automatically in CI (`docker` job on `ubuntu-latest`):
+https://github.com/sevdeturker00-byte/assignment5/actions/runs/46141109108/job/140967024698
 
-- `--allow-net`: listen on HTTP/WebSocket port `8000` (and connect to Turso if
-  configured).
-- `--allow-env`: read `PORT`, `DATABASE_URL`, `JWT_SECRET`, `APP_ENV`, `UPLOAD_DIR`, etc.
-- `--allow-read`: read Drizzle migration files (`./drizzle`), SQLite database, and
-  uploaded files.
-- `--allow-write`: write SQLite database/WAL files in `/data` and uploaded images in
-  `/app/uploads`.
-- `--allow-ffi`: required by `@libsql/client` native SQLite bindings.
-- `--allow-sys`: required by Deno/libSQL runtime OS info lookups.
+```bash
+docker build -t tasks-api .
+docker images tasks-api --format "table {{.Repository}}\t{{.Tag}}\t{{.Size}}"
 
-_(Pending live Docker Desktop build & volume persistence curl output once Docker Desktop
-is installed.)_
+docker volume create tasksdata
+CID=$(docker run -d --rm -p 8000:8000 -v tasksdata:/data tasks-api)
+curl -s http://localhost:8000/health
+# {"ok":true}
+curl -s -X POST http://localhost:8000/auth/register \
+  -H 'content-type: application/json' \
+  -d '{"email":"docker@example.com","password":"password123"}'
+# HTTP 201: {"id":1,"email":"docker@example.com","role":"user"}
+
+docker stop "$CID"
+CID2=$(docker run -d --rm -p 8000:8000 -v tasksdata:/data tasks-api)
+curl -s -X POST http://localhost:8000/auth/register \
+  -H 'content-type: application/json' \
+  -d '{"email":"docker@example.com","password":"password123"}'
+# HTTP 409: {"error":"email already registered","requestId":"..."}
+```
+
+- **Non-root user:** Runs as `USER deno` (not `root`), and `deno install` / `deno cache`
+  also run as `USER deno` so `/deno-dir` stays writable for `Deno.openKv()`.
+- **Image size & reduction:** Excluded `ui/`, `tests/`, `scripts/`, `.git/`, and local
+  databases via `.dockerignore` and cached `deno.json` + `deno.lock` before `src/` so
+  rebuilds reuse the dependency layer. Switching the base image from Debian-based
+  `denoland/deno:2.6.3` to `denoland/deno:alpine-2.6.3` (or `distroless`) would shrink the
+  final image further.
+- **Permission flags in `CMD`:**
+  - `--allow-net`: listen on HTTP/WebSocket port `8000` (and connect to Turso if
+    configured).
+  - `--allow-env`: read `PORT`, `DATABASE_URL`, `JWT_SECRET`, `APP_ENV`, `UPLOAD_DIR`,
+    etc.
+  - `--allow-read`: read Drizzle migration files (`./drizzle`), SQLite database, and
+    uploaded files.
+  - `--allow-write`: write SQLite database/WAL files in `/data` and uploaded images in
+    `/app/uploads`.
+  - `--allow-ffi`: required by `@libsql/client` native SQLite bindings.
+  - `--allow-sys`: required by Deno/libSQL runtime OS info lookups.
 
 ### Bonus 18: Continuous integration
 
