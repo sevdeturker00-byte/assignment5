@@ -11,8 +11,12 @@ import {
   requireAuth,
   requireRole,
   signToken,
+  verifyToken,
 } from "./auth.ts";
 import { type AppConfig, parseConfig } from "./config.ts";
+import { LoginRateLimiter } from "./rate_limit.ts";
+import { TaskCache } from "./cache.ts";
+import { WsHub } from "./ws.ts";
 
 const ErrorSchema = z.object({
   error: z.string(),
@@ -110,6 +114,11 @@ const SWAGGER_HTML = `<!doctype html>
 export interface AppOptions {
   config?: Partial<AppConfig>;
   logger?: (line: string) => void;
+  kv?: Deno.Kv;
+  rateLimiter?: LoginRateLimiter;
+  wsHub?: WsHub;
+  /** Optional hook invoked whenever GET /api/tasks/:id reads from the database (cache miss). */
+  onTaskDbRead?: () => void;
   /** Optional hook executed inside the registration transaction (used to test rollback). */
   onRegisterInTx?: (
     tx: Parameters<Parameters<OrmDb["transaction"]>[0]>[0],
@@ -133,6 +142,9 @@ export function createApp(database: Db, options: AppOptions = {}) {
   });
 
   const log = options.logger ?? ((line: string) => console.log(line));
+  const rateLimiter = options.rateLimiter ?? new LoginRateLimiter();
+  const wsHub = options.wsHub ?? new WsHub();
+  const cache = options.kv ? new TaskCache(options.kv) : null;
 
   const app = new OpenAPIHono<Env>({
     defaultHook: (result, c) => {
@@ -155,7 +167,11 @@ export function createApp(database: Db, options: AppOptions = {}) {
     c.set("requestId", requestId);
     const start = performance.now();
     await next();
-    c.res.headers.set("x-request-id", requestId);
+    try {
+      c.res.headers.set("x-request-id", requestId);
+    } catch {
+      // Upgraded WebSocket (101) responses have immutable headers.
+    }
     log(
       JSON.stringify({
         requestId,
@@ -246,6 +262,20 @@ export function createApp(database: Db, options: AppOptions = {}) {
     }
   });
 
+  // Bonus 13: authenticated WebSocket endpoint for live per-user task updates.
+  app.get("/ws", async (c) => {
+    const token = c.req.query("token") ?? "";
+    const payload = await verifyToken(token, baseConfig.JWT_SECRET);
+    if (payload === null) {
+      return c.json({ error: "unauthorized", requestId: c.get("requestId") }, 401);
+    }
+    const { socket, response } = Deno.upgradeWebSocket(c.req.raw);
+    socket.onopen = () => wsHub.add(payload.userId, socket);
+    socket.onclose = () => wsHub.remove(payload.userId, socket);
+    socket.onerror = () => wsHub.remove(payload.userId, socket);
+    return response;
+  });
+
   const registerRoute = createRoute({
     method: "post",
     path: "/auth/register",
@@ -326,7 +356,7 @@ export function createApp(database: Db, options: AppOptions = {}) {
     method: "post",
     path: "/auth/login",
     tags: ["Auth"],
-    summary: "Log in and receive a signed JWT",
+    summary: "Log in and receive a signed JWT (rate-limited after 5 failures)",
     request: {
       body: {
         content: { "application/json": { schema: CredentialsSchema } },
@@ -345,23 +375,42 @@ export function createApp(database: Db, options: AppOptions = {}) {
         description: "Invalid email or password",
         content: { "application/json": { schema: ErrorSchema } },
       },
+      429: {
+        description: "Too many failed login attempts",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
     },
   });
   app.openapi(loginRoute, async (c) => {
     const parsed = c.req.valid("json");
     const email = parsed.email.toLowerCase();
 
+    // Bonus 15: check rate limit before verifying credentials.
+    const limitStatus = rateLimiter.check(email);
+    if (limitStatus.blocked) {
+      c.header("Retry-After", String(limitStatus.retryAfterSeconds));
+      return c.json(
+        {
+          error: "too many failed login attempts, try again later",
+          requestId: c.get("requestId"),
+        },
+        429,
+      );
+    }
+
     const user = await database.pool.use(async (db) => {
       const [row] = await db.select().from(users).where(eq(users.email, email));
       return row;
     });
     if (!user || !(await checkPassword(parsed.password, user.passwordHash))) {
+      rateLimiter.recordFailure(email);
       return c.json(
         { error: "invalid email or password", requestId: c.get("requestId") },
         401,
       );
     }
 
+    rateLimiter.clear(email);
     const token = await signToken(user.id, user.role, {
       secret: baseConfig.JWT_SECRET,
     });
@@ -558,6 +607,7 @@ export function createApp(database: Db, options: AppOptions = {}) {
       return row;
     });
 
+    wsHub.broadcast(userId, { type: "task.created", task: created });
     return c.json(created, 201);
   });
 
@@ -565,7 +615,7 @@ export function createApp(database: Db, options: AppOptions = {}) {
     method: "get",
     path: "/api/tasks/{id}",
     tags: ["Tasks"],
-    summary: "Get one task by id",
+    summary: "Get one task by id (cached for 60s in Deno KV — Bonus 16)",
     security: [{ Bearer: [] }],
     request: { params: IdParamSchema },
     responses: {
@@ -589,16 +639,31 @@ export function createApp(database: Db, options: AppOptions = {}) {
       return c.json({ error: "not found", requestId: c.get("requestId") }, 404);
     }
 
+    const userId = c.get("userId");
+    const taskId = parsedId.data;
+
+    if (cache) {
+      const cached = await cache.get(userId, taskId);
+      if (cached) {
+        return c.json(cached, 200);
+      }
+    }
+
+    options.onTaskDbRead?.();
     const task = await database.pool.use(async (db) => {
       const [row] = await db
         .select()
         .from(tasks)
-        .where(ownActiveTask(parsedId.data, c.get("userId")));
+        .where(ownActiveTask(taskId, userId));
       return row;
     });
 
     if (!task) {
       return c.json({ error: "not found", requestId: c.get("requestId") }, 404);
+    }
+
+    if (cache) {
+      await cache.set(userId, taskId, task);
     }
     return c.json(task, 200);
   });
@@ -638,6 +703,7 @@ export function createApp(database: Db, options: AppOptions = {}) {
       return c.json({ error: "not found", requestId: c.get("requestId") }, 404);
     }
     const parsed = c.req.valid("json");
+    const userId = c.get("userId");
 
     const updated = await database.pool.use(async (db) => {
       const [row] = await db
@@ -650,7 +716,7 @@ export function createApp(database: Db, options: AppOptions = {}) {
           priority: parsed.priority,
           dueDate: parsed.dueDate ?? null,
         })
-        .where(ownActiveTask(parsedId.data, c.get("userId")))
+        .where(ownActiveTask(parsedId.data, userId))
         .returning();
       return row;
     });
@@ -658,6 +724,8 @@ export function createApp(database: Db, options: AppOptions = {}) {
     if (!updated) {
       return c.json({ error: "not found", requestId: c.get("requestId") }, 404);
     }
+    if (cache) await cache.invalidate(userId, parsedId.data);
+    wsHub.broadcast(userId, { type: "task.updated", task: updated });
     return c.json(updated, 200);
   });
 
@@ -688,19 +756,22 @@ export function createApp(database: Db, options: AppOptions = {}) {
     if (!parsedId.success) {
       return c.json({ error: "not found", requestId: c.get("requestId") }, 404);
     }
+    const userId = c.get("userId");
 
     const deleted = await database.pool.use(async (db) => {
       const [row] = await db
         .update(tasks)
         .set({ deletedAt: Math.floor(Date.now() / 1000) })
-        .where(ownActiveTask(parsedId.data, c.get("userId")))
-        .returning({ id: tasks.id });
+        .where(ownActiveTask(parsedId.data, userId))
+        .returning();
       return row;
     });
 
     if (!deleted) {
       return c.json({ error: "not found", requestId: c.get("requestId") }, 404);
     }
+    if (cache) await cache.invalidate(userId, parsedId.data);
+    wsHub.broadcast(userId, { type: "task.deleted", task: deleted });
     return c.json({ ok: true }, 200);
   });
 
@@ -731,6 +802,7 @@ export function createApp(database: Db, options: AppOptions = {}) {
     if (!parsedId.success) {
       return c.json({ error: "not found", requestId: c.get("requestId") }, 404);
     }
+    const userId = c.get("userId");
 
     const restored = await database.pool.use(async (db) => {
       const [row] = await db
@@ -739,7 +811,7 @@ export function createApp(database: Db, options: AppOptions = {}) {
         .where(
           and(
             eq(tasks.id, parsedId.data),
-            eq(tasks.userId, c.get("userId")),
+            eq(tasks.userId, userId),
             isNotNull(tasks.deletedAt),
           ),
         )
@@ -750,10 +822,11 @@ export function createApp(database: Db, options: AppOptions = {}) {
     if (!restored) {
       return c.json({ error: "not found", requestId: c.get("requestId") }, 404);
     }
+    if (cache) await cache.invalidate(userId, parsedId.data);
+    wsHub.broadcast(userId, { type: "task.restored", task: restored });
     return c.json(restored, 200);
   });
 
-  // Bonus 12: upload an image attachment (PNG/JPEG, <= 1 MB) under a UUID filename.
   const uploadAttachmentRoute = createRoute({
     method: "post",
     path: "/api/tasks/{id}/attachment",
@@ -845,6 +918,8 @@ export function createApp(database: Db, options: AppOptions = {}) {
     if (!updated) {
       return c.json({ error: "not found", requestId: c.get("requestId") }, 404);
     }
+    if (cache) await cache.invalidate(userId, parsedId.data);
+    wsHub.broadcast(userId, { type: "task.updated", task: updated });
     return c.json(updated, 200);
   });
 

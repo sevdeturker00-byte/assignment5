@@ -2,6 +2,7 @@
 import { createApp } from "./app.ts";
 import { loadConfig } from "./config.ts";
 import { createDb, migrate } from "./db.ts";
+import { purgeOldDone } from "./jobs.ts";
 
 let config;
 try {
@@ -17,4 +18,13 @@ const db = createDb(config.DATABASE_URL, {
 });
 await migrate(db);
 
-Deno.serve({ port: config.PORT }, createApp(db, { config }).fetch);
+// Bonus 16: open Deno KV once at startup for task caching.
+const kv = await Deno.openKv();
+
+// Bonus 14: nightly background job removing done tasks older than 30 days.
+Deno.cron("purge old done tasks", "0 3 * * *", async () => {
+  const removed = await purgeOldDone(db, 30);
+  console.log(JSON.stringify({ job: "purge", removed }));
+});
+
+Deno.serve({ port: config.PORT }, createApp(db, { config, kv }).fetch);
