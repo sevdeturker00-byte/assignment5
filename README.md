@@ -237,6 +237,17 @@ curl -s http://localhost:8000/api/admin/users \
    - Fix: Used `file:///` URLs (or relative paths) whenever importing local modules in
      helper scripts on Windows.
 
+7. **Flaky JWT tamper test on GitHub Actions due to Base64URL padding bits**
+   - What surprised me: Run #1 on `main` passed green on Ubuntu CI, then Run #3 on
+     `ci-red-demo` failed `deno task test` even with identical code.
+   - Root cause: An HS256 HMAC is 256 bits; `43 × 6 = 258`, so the last Base64URL
+     character carries 2 unused padding bits. Flipping the final character between `a`
+     (`011010`) and `b` (`011011`) — or from `Y`/`Z` (`011000`/`011001`) to `a` — leaves
+     the top 4 bits identical, so `jose` decoded the exact same 32-byte signature ~6% of
+     the time and returned `200` instead of `401`.
+   - Fix: Tampered with a character 10 positions before the end of the signature
+     (`token.length - 10`), where all 6 bits are real HMAC bits.
+
 ---
 
 ## Bonuses claimed
@@ -256,8 +267,8 @@ Three sequential migration files are committed in `drizzle/`:
    `idx_tasks_user_status` in `src/schema.ts`. It contains real `ALTER TABLE` statements
    and `CREATE INDEX`.
 3. `drizzle/0002_short_nova.sql`: generated after switching to stateless JWTs (Bonus 7),
-   executing
-   `DROP TABLE \`sessions\`;`so the migrations stay strictly in sync with`src/schema.ts`.
+   executing ``DROP TABLE `sessions`;`` so the migrations stay strictly in sync with
+   `src/schema.ts`.
 
 ### Bonus 2: Soft delete, restore and a transaction
 
@@ -542,10 +553,18 @@ is installed.)_
 ### Bonus 18: Continuous integration
 
 Added `.github/workflows/ci.yml` running `deno fmt --check`, `deno lint`,
-`deno task check`, and `deno task test` on every push and pull request.
+`deno task check`, and `deno task test` on every `push` and `pull_request` using
+`denoland/setup-deno@v2` (`v2.x`).
 
-_(Pending GitHub push — green and red workflow run links will be added here after pushing
-to GitHub.)_
+- **Green run (`main`):**
+  https://github.com/sevdeturker00-byte/assignment5/actions/runs/46138012182
+- **Red run (`ci-red-demo`, intentional failing assertion in `tests/health_test.ts`):**
+  https://github.com/sevdeturker00-byte/assignment5/actions/runs/46138117870
+- **What happened & log:** Pushing `main` produced a green CI run immediately. I then
+  created branch `ci-red-demo`, changed `assertEquals(res.status, 200)` to `500` in
+  `tests/health_test.ts` to confirm CI catches regressions (red run above), and restored
+  the test. That run also uncovered the Base64URL trailing padding-bit bug in the JWT
+  tamper test (documented in _My own log_ #7), which I fixed on `main`.
 
 ### Bonus 19: Deploy
 
@@ -557,7 +576,9 @@ added here.)_
 
 ### Bonus 20: Git repository
 
-Local Git repository initialized with `.gitignore` excluding `.env`, `*.db*`, `uploads/`,
-and `node_modules`, with incremental step-by-step commits showing the development history.
-
-_(Pending GitHub remote push — repository URL will be added here after pushing.)_
+- **Repository URL:** https://github.com/sevdeturker00-byte/assignment5
+- `.gitignore` excludes `.env`, `*.db`, `*.db-journal`, `*.db-wal`, `*.db-shm`,
+  `node_modules`, `dist`, and `uploads/`.
+- Clean incremental commit history following the assignment milestones from starter setup
+  through required core, bonuses, CI, and documentation; runs directly after `git clone`
+  and `deno task test` on any machine with Deno 2.

@@ -16,9 +16,10 @@ Deno.test("Bonus 7: JWT rejects tampered, expired, and wrong-secret tokens (401)
   const app = await freshApp({ config: { JWT_SECRET: secret } });
   const token = await registerAndLogin(app, "jwt@example.com");
 
-  // Tamper with the signature by flipping the last character.
-  const lastChar = token.at(-1) === "a" ? "b" : "a";
-  const tampered = token.slice(0, -1) + lastChar;
+  // Tamper with a middle signature character (avoiding the final Base64URL char's 2 unused padding bits).
+  const idx = token.length - 10;
+  const replacement = token[idx] === "A" ? "B" : "A";
+  const tampered = token.slice(0, idx) + replacement + token.slice(idx + 1);
   const tamperedRes = await app.request("/api/tasks", {
     headers: { authorization: `Bearer ${tampered}` },
   });
