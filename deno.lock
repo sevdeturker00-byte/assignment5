@@ -6,6 +6,7 @@
     "npm:@hono/zod-openapi@1": "1.6.3_hono@4.13.18_zod@4.6.7",
     "npm:@libsql/client@0.15": "0.15.15",
     "npm:bcryptjs@3": "3.0.3",
+    "npm:drizzle-kit@*": "0.31.11",
     "npm:drizzle-kit@0.31": "0.31.11",
     "npm:drizzle-orm@0.44": "0.44.7_@libsql+client@0.15.15",
     "npm:hono@4": "4.13.18",

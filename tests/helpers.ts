@@ -1,6 +1,6 @@
 // Fatıma Sevde Türker, 2024502066
-import { createApp } from "../src/app.ts";
-import { createDb, migrate } from "../src/db.ts";
+import { type AppOptions, createApp } from "../src/app.ts";
+import { createDb, type Db, migrate } from "../src/db.ts";
 
 export type TestApp = ReturnType<typeof createApp>;
 
@@ -9,11 +9,16 @@ export type TestApp = ReturnType<typeof createApp>;
  * (An in-memory database loses its tables after a transaction with libSQL,
  * so a temporary file is the safe choice.)
  */
-export async function freshApp() {
+export async function freshDb(): Promise<Db> {
   const file = await Deno.makeTempFile({ suffix: ".db" });
   const db = createDb(`file:${file}`);
   await migrate(db);
-  return createApp(db);
+  return db;
+}
+
+export async function freshApp(options: AppOptions = {}) {
+  const db = await freshDb();
+  return createApp(db, options);
 }
 
 /** Register a user and return their auth token. */

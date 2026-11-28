@@ -19,12 +19,14 @@ Deno.test("POST, GET, PUT, DELETE /api/tasks work for the owner", async () => {
     description: "Complete Steps 1 to 10",
     category: "study",
     priority: "high",
+    dueDate: "2026-12-15",
   });
   assertEquals(createRes.status, 201);
   assertEquals(created.title, "Finish MIS 233 assignment");
   assertEquals(created.status, "todo");
   assertEquals(created.priority, "high");
   assertEquals(created.category, "study");
+  assertEquals(created.dueDate, "2026-12-15");
   assertExists(created.createdAt);
 
   const getRes = await app.request(`/api/tasks/${created.id}`, {
@@ -45,11 +47,13 @@ Deno.test("POST, GET, PUT, DELETE /api/tasks work for the owner", async () => {
       status: "in-progress",
       priority: "high",
       category: "study",
+      dueDate: "2026-12-20",
     }),
   });
   assertEquals(putRes.status, 200);
   const updated = await putRes.json();
   assertEquals(updated.status, "in-progress");
+  assertEquals(updated.dueDate, "2026-12-20");
 
   const delRes = await app.request(`/api/tasks/${created.id}`, {
     method: "DELETE",
@@ -117,9 +121,11 @@ Deno.test("GET /api/tasks supports pagination, filtering, and rejects bad query 
   const app = await freshApp();
   const token = await registerAndLogin(app, "pager@example.com");
 
+  // Registration automatically adds 1 welcome task (status: todo).
   await createTask(app, token, { title: "Task 1", status: "todo" });
   await createTask(app, token, { title: "Task 2", status: "done" });
   await createTask(app, token, { title: "Task 3", status: "todo" });
+  // Total tasks for user = 4 (Welcome + Task 1 + Task 2 + Task 3).
 
   const page2Res = await app.request("/api/tasks?page=2&limit=2", {
     headers: { authorization: `Bearer ${token}` },
@@ -128,8 +134,8 @@ Deno.test("GET /api/tasks supports pagination, filtering, and rejects bad query 
   const page2 = await page2Res.json();
   assertEquals(page2.page, 2);
   assertEquals(page2.limit, 2);
-  assertEquals(page2.total, 3);
-  assertEquals(page2.items.length, 1);
+  assertEquals(page2.total, 4);
+  assertEquals(page2.items.length, 2);
 
   const doneRes = await app.request("/api/tasks?status=done", {
     headers: { authorization: `Bearer ${token}` },
