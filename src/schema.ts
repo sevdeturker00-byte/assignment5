@@ -10,12 +10,6 @@ export const users = sqliteTable("users", {
   createdAt: integer("created_at").notNull().default(sql`(strftime('%s','now'))`),
 });
 
-export const sessions = sqliteTable("sessions", {
-  token: text("token").primaryKey(),
-  userId: integer("user_id").notNull().references(() => users.id),
-  expiresAt: integer("expires_at").notNull(),
-});
-
 export const tasks = sqliteTable(
   "tasks",
   {

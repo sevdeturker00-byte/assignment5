@@ -1,9 +1,20 @@
 // Fatıma Sevde Türker, 2024502066
 import { createApp } from "./app.ts";
+import { loadConfig } from "./config.ts";
 import { createDb, migrate } from "./db.ts";
 
-const db = createDb(Deno.env.get("DATABASE_URL") ?? "file:./tasks.db");
+let config;
+try {
+  config = loadConfig();
+} catch (err) {
+  console.error((err as Error).message);
+  Deno.exit(1);
+}
+
+const db = createDb(config.DATABASE_URL, {
+  authToken: config.DATABASE_AUTH_TOKEN,
+  poolSize: config.POOL_SIZE,
+});
 await migrate(db);
 
-const port = Number(Deno.env.get("PORT") ?? 8000);
-Deno.serve({ port }, createApp(db).fetch);
+Deno.serve({ port: config.PORT }, createApp(db, { config }).fetch);

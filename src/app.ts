@@ -1,30 +1,66 @@
 // Fatıma Sevde Türker, 2024502066
-import { Hono } from "hono";
-import { and, count, desc, eq, isNotNull, isNull } from "drizzle-orm";
-import { z } from "zod";
+import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
+import { HTTPException } from "hono/http-exception";
+import { and, count, desc, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import type { Db, OrmDb } from "./db.ts";
-import { tasks, users } from "./schema.ts";
+import { type Role, tasks, users } from "./schema.ts";
 import {
   checkPassword,
-  createSession,
   type Env,
   hashPassword,
   requireAuth,
+  requireRole,
+  signToken,
 } from "./auth.ts";
+import { type AppConfig, parseConfig } from "./config.ts";
+
+const ErrorSchema = z.object({
+  error: z.string(),
+  issues: z.array(z.unknown()).optional(),
+  requestId: z.string().optional(),
+});
 
 const CredentialsSchema = z.object({
-  email: z.email(),
-  password: z.string().min(8),
+  email: z.email().openapi({ example: "demo@example.com" }),
+  password: z.string().min(8).openapi({ example: "demo12345" }),
+});
+
+const UserPublicSchema = z.object({
+  id: z.number().int(),
+  email: z.string(),
+  role: z.enum(["user", "admin"]),
+  createdAt: z.number().int().optional(),
+});
+
+const TaskSchema = z.object({
+  id: z.number().int(),
+  userId: z.number().int(),
+  title: z.string(),
+  description: z.string().nullable(),
+  category: z.enum(["study", "work", "personal", "other"]),
+  status: z.enum(["todo", "in-progress", "done"]),
+  priority: z.enum(["low", "medium", "high"]),
+  dueDate: z.string().nullable(),
+  deletedAt: z.number().int().nullable(),
+  attachment: z.string().nullable(),
+  attachmentType: z.string().nullable(),
+  createdAt: z.number().int(),
 });
 
 const TaskBodySchema = z.object({
-  title: z.string().trim().min(1).max(100),
-  description: z.string().trim().max(500).nullable().optional(),
+  title: z.string().trim().min(1).max(100).openapi({ example: "Submit Assignment 5" }),
+  description: z.string().trim().max(500).nullable().optional().openapi({
+    example: "Double check README and curl outputs",
+  }),
   category: z.enum(["study", "work", "personal", "other"]).default("personal"),
   status: z.enum(["todo", "in-progress", "done"]).default("todo"),
   priority: z.enum(["low", "medium", "high"]).default("medium"),
-  dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD").nullable()
-    .optional(),
+  dueDate: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD")
+    .nullable()
+    .optional()
+    .openapi({ example: "2026-12-15" }),
 });
 
 const ListQuerySchema = z.object({
@@ -35,12 +71,45 @@ const ListQuerySchema = z.object({
   category: z.enum(["study", "work", "personal", "other"]).optional(),
 });
 
+const IdParamSchema = z.object({
+  id: z.string().openapi({ param: { name: "id", in: "path" }, example: "1" }),
+});
+
 const TaskIdSchema = z.coerce.number().int().positive();
+
+const MAX_UPLOAD_BYTES = 1_000_000;
+const ALLOWED_MIME_TYPES: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+};
 
 const ownActiveTask = (id: number, userId: number) =>
   and(eq(tasks.id, id), eq(tasks.userId, userId), isNull(tasks.deletedAt));
 
+const SWAGGER_HTML = `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tasks API — OpenAPI Docs</title>
+    <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css" />
+  </head>
+  <body>
+    <div id="swagger-ui"></div>
+    <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
+    <script>
+      window.ui = SwaggerUIBundle({
+        url: "/openapi.json",
+        dom_id: "#swagger-ui",
+        persistAuthorization: true,
+      });
+    </script>
+  </body>
+</html>`;
+
 export interface AppOptions {
+  config?: Partial<AppConfig>;
+  logger?: (line: string) => void;
   /** Optional hook executed inside the registration transaction (used to test rollback). */
   onRegisterInTx?: (
     tx: Parameters<Parameters<OrmDb["transaction"]>[0]>[0],
@@ -50,18 +119,162 @@ export interface AppOptions {
 
 /** Build the whole application around a database, so tests can give it their own. */
 export function createApp(database: Db, options: AppOptions = {}) {
-  const app = new Hono<Env>();
+  const baseConfig = parseConfig({
+    PORT: options.config?.PORT !== undefined ? String(options.config.PORT) : undefined,
+    DATABASE_URL: options.config?.DATABASE_URL,
+    DATABASE_AUTH_TOKEN: options.config?.DATABASE_AUTH_TOKEN,
+    JWT_SECRET: options.config?.JWT_SECRET ?? Deno.env.get("JWT_SECRET"),
+    APP_ENV: options.config?.APP_ENV ?? "test",
+    ADMIN_EMAIL: options.config?.ADMIN_EMAIL ?? Deno.env.get("ADMIN_EMAIL"),
+    POOL_SIZE: options.config?.POOL_SIZE !== undefined
+      ? String(options.config.POOL_SIZE)
+      : undefined,
+    UPLOAD_DIR: options.config?.UPLOAD_DIR,
+  });
 
-  app.get("/health", (c) => c.json({ ok: true }));
+  const log = options.logger ?? ((line: string) => console.log(line));
 
-  app.post("/auth/register", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const parsed = CredentialsSchema.safeParse(body);
-    if (!parsed.success) {
-      return c.json({ error: "validation failed", issues: parsed.error.issues }, 400);
+  const app = new OpenAPIHono<Env>({
+    defaultHook: (result, c) => {
+      if (!result.success) {
+        return c.json(
+          {
+            error: "validation failed",
+            issues: result.error.issues,
+            requestId: c.get("requestId"),
+          },
+          400,
+        );
+      }
+    },
+  });
+
+  // Bonus 10: structured JSON logging and x-request-id on every response.
+  app.use("*", async (c, next) => {
+    const requestId = crypto.randomUUID();
+    c.set("requestId", requestId);
+    const start = performance.now();
+    await next();
+    c.res.headers.set("x-request-id", requestId);
+    log(
+      JSON.stringify({
+        requestId,
+        method: c.req.method,
+        path: c.req.path,
+        status: c.res.status,
+        ms: Math.round(performance.now() - start),
+      }),
+    );
+  });
+
+  // Bonus 8: OpenAPI Bearer security scheme & Swagger UI page.
+  app.openAPIRegistry.registerComponent("securitySchemes", "Bearer", {
+    type: "http",
+    scheme: "bearer",
+    bearerFormat: "JWT",
+  });
+
+  const healthRoute = createRoute({
+    method: "get",
+    path: "/health",
+    tags: ["Health"],
+    summary: "Basic health check",
+    responses: {
+      200: {
+        description: "Service is up",
+        content: {
+          "application/json": { schema: z.object({ ok: z.boolean() }) },
+        },
+      },
+    },
+  });
+  app.openapi(healthRoute, (c) => c.json({ ok: true }, 200));
+
+  const healthzRoute = createRoute({
+    method: "get",
+    path: "/healthz",
+    tags: ["Health"],
+    summary: "Liveness probe (Bonus 11)",
+    responses: {
+      200: {
+        description: "Process is alive",
+        content: {
+          "application/json": {
+            schema: z.object({ ok: z.boolean(), status: z.string() }),
+          },
+        },
+      },
+    },
+  });
+  app.openapi(healthzRoute, (c) => c.json({ ok: true, status: "alive" }, 200));
+
+  const readyzRoute = createRoute({
+    method: "get",
+    path: "/readyz",
+    tags: ["Health"],
+    summary: "Readiness probe checking database connectivity (Bonus 11)",
+    responses: {
+      200: {
+        description: "Database is reachable",
+        content: {
+          "application/json": { schema: z.object({ ready: z.boolean() }) },
+        },
+      },
+      503: {
+        description: "Database is unavailable",
+        content: {
+          "application/json": {
+            schema: z.object({
+              ready: z.boolean(),
+              error: z.string(),
+              requestId: z.string().optional(),
+            }),
+          },
+        },
+      },
+    },
+  });
+  app.openapi(readyzRoute, async (c) => {
+    try {
+      await database.pool.use((db) => db.run(sql`SELECT 1`));
+      return c.json({ ready: true }, 200);
+    } catch {
+      return c.json(
+        { ready: false, error: "database not ready", requestId: c.get("requestId") },
+        503,
+      );
     }
+  });
 
-    const email = parsed.data.email.toLowerCase();
+  const registerRoute = createRoute({
+    method: "post",
+    path: "/auth/register",
+    tags: ["Auth"],
+    summary: "Register a new user and create a welcome task in one transaction",
+    request: {
+      body: {
+        content: { "application/json": { schema: CredentialsSchema } },
+      },
+    },
+    responses: {
+      201: {
+        description: "User registered",
+        content: { "application/json": { schema: UserPublicSchema } },
+      },
+      400: {
+        description: "Validation error",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+      409: {
+        description: "Email already registered",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+    },
+  });
+  app.openapi(registerRoute, async (c) => {
+    const parsed = c.req.valid("json");
+    const email = parsed.email.toLowerCase();
+
     const existing = await database.pool.use(async (db) => {
       const [row] = await db.select({ id: users.id }).from(users).where(
         eq(users.email, email),
@@ -69,17 +282,24 @@ export function createApp(database: Db, options: AppOptions = {}) {
       return row;
     });
     if (existing) {
-      return c.json({ error: "email already registered" }, 409);
+      return c.json(
+        { error: "email already registered", requestId: c.get("requestId") },
+        409,
+      );
     }
 
-    const passwordHash = await hashPassword(parsed.data.password);
-    // Bonus 2: create the user and their welcome task atomically in one transaction.
+    const passwordHash = await hashPassword(parsed.password);
+    const assignedRole: Role =
+      baseConfig.ADMIN_EMAIL && email === baseConfig.ADMIN_EMAIL.toLowerCase()
+        ? "admin"
+        : "user";
+
     const created = await database.pool.use((db) =>
       db.transaction(async (tx) => {
         const [user] = await tx
           .insert(users)
-          .values({ email, passwordHash })
-          .returning({ id: users.id, email: users.email });
+          .values({ email, passwordHash, role: assignedRole })
+          .returning({ id: users.id, email: users.email, role: users.role });
 
         if (options.onRegisterInTx) {
           await options.onRegisterInTx(tx, user.id);
@@ -102,30 +322,121 @@ export function createApp(database: Db, options: AppOptions = {}) {
     return c.json(created, 201);
   });
 
-  app.post("/auth/login", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const parsed = CredentialsSchema.safeParse(body);
-    if (!parsed.success) {
-      return c.json({ error: "validation failed", issues: parsed.error.issues }, 400);
-    }
+  const loginRoute = createRoute({
+    method: "post",
+    path: "/auth/login",
+    tags: ["Auth"],
+    summary: "Log in and receive a signed JWT",
+    request: {
+      body: {
+        content: { "application/json": { schema: CredentialsSchema } },
+      },
+    },
+    responses: {
+      200: {
+        description: "Login succeeded",
+        content: { "application/json": { schema: z.object({ token: z.string() }) } },
+      },
+      400: {
+        description: "Validation error",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+      401: {
+        description: "Invalid email or password",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+    },
+  });
+  app.openapi(loginRoute, async (c) => {
+    const parsed = c.req.valid("json");
+    const email = parsed.email.toLowerCase();
 
-    const email = parsed.data.email.toLowerCase();
     const user = await database.pool.use(async (db) => {
       const [row] = await db.select().from(users).where(eq(users.email, email));
       return row;
     });
-    if (!user || !(await checkPassword(parsed.data.password, user.passwordHash))) {
-      return c.json({ error: "invalid email or password" }, 401);
+    if (!user || !(await checkPassword(parsed.password, user.passwordHash))) {
+      return c.json(
+        { error: "invalid email or password", requestId: c.get("requestId") },
+        401,
+      );
     }
 
-    const token = await createSession(database, user.id);
+    const token = await signToken(user.id, user.role, {
+      secret: baseConfig.JWT_SECRET,
+    });
     return c.json({ token }, 200);
   });
 
-  app.use("/api/*", requireAuth(database));
+  app.use("/api/*", requireAuth(baseConfig.JWT_SECRET));
+  app.use("/api/admin/*", requireRole("admin"));
 
-  // Bonus 3: single GROUP BY query instead of N+1 queries.
-  app.get("/api/me/summary", async (c) => {
+  const adminUsersRoute = createRoute({
+    method: "get",
+    path: "/api/admin/users",
+    tags: ["Admin"],
+    summary: "List all users (admin role required — Bonus 9)",
+    security: [{ Bearer: [] }],
+    responses: {
+      200: {
+        description: "All registered users without password hashes",
+        content: {
+          "application/json": {
+            schema: z.object({ users: z.array(UserPublicSchema) }),
+          },
+        },
+      },
+      401: {
+        description: "Unauthorized",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+      403: {
+        description: "Forbidden (non-admin role)",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+    },
+  });
+  app.openapi(adminUsersRoute, async (c) => {
+    const list = await database.pool.use((db) =>
+      db
+        .select({
+          id: users.id,
+          email: users.email,
+          role: users.role,
+          createdAt: users.createdAt,
+        })
+        .from(users)
+    );
+    return c.json({ users: list }, 200);
+  });
+
+  const summaryRoute = createRoute({
+    method: "get",
+    path: "/api/me/summary",
+    tags: ["Tasks"],
+    summary: "Return task counts grouped by status in one query (Bonus 3)",
+    security: [{ Bearer: [] }],
+    responses: {
+      200: {
+        description: "Task counts per status",
+        content: {
+          "application/json": {
+            schema: z.object({
+              todo: z.number().int(),
+              "in-progress": z.number().int(),
+              done: z.number().int(),
+              total: z.number().int(),
+            }),
+          },
+        },
+      },
+      401: {
+        description: "Unauthorized",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+    },
+  });
+  app.openapi(summaryRoute, async (c) => {
     const userId = c.get("userId");
     const rows = await database.pool.use((db) =>
       db
@@ -140,17 +451,43 @@ export function createApp(database: Db, options: AppOptions = {}) {
       summary[row.status] = row.n;
       summary.total += row.n;
     }
-    return c.json(summary);
+    return c.json(summary, 200);
   });
 
-  app.get("/api/tasks", async (c) => {
-    const parsed = ListQuerySchema.safeParse(c.req.query());
-    if (!parsed.success) {
-      return c.json({ error: "validation failed", issues: parsed.error.issues }, 400);
-    }
-
+  const listTasksRoute = createRoute({
+    method: "get",
+    path: "/api/tasks",
+    tags: ["Tasks"],
+    summary: "List your active tasks with pagination and filters",
+    security: [{ Bearer: [] }],
+    request: { query: ListQuerySchema },
+    responses: {
+      200: {
+        description: "Paginated tasks",
+        content: {
+          "application/json": {
+            schema: z.object({
+              items: z.array(TaskSchema),
+              page: z.number().int(),
+              limit: z.number().int(),
+              total: z.number().int(),
+            }),
+          },
+        },
+      },
+      400: {
+        description: "Invalid query parameters",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+      401: {
+        description: "Unauthorized",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+    },
+  });
+  app.openapi(listTasksRoute, async (c) => {
     const userId = c.get("userId");
-    const { page, limit, status, priority, category } = parsed.data;
+    const { page, limit, status, priority, category } = c.req.valid("query");
     const conditions = [eq(tasks.userId, userId), isNull(tasks.deletedAt)];
     if (status) conditions.push(eq(tasks.status, status));
     if (priority) conditions.push(eq(tasks.priority, priority));
@@ -174,28 +511,48 @@ export function createApp(database: Db, options: AppOptions = {}) {
       return { items: rows, total: totalRow?.total ?? 0 };
     });
 
-    return c.json({ items, page, limit, total });
+    return c.json({ items, page, limit, total }, 200);
   });
 
-  app.post("/api/tasks", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const parsed = TaskBodySchema.safeParse(body);
-    if (!parsed.success) {
-      return c.json({ error: "validation failed", issues: parsed.error.issues }, 400);
-    }
-
+  const createTaskRoute = createRoute({
+    method: "post",
+    path: "/api/tasks",
+    tags: ["Tasks"],
+    summary: "Create a new task",
+    security: [{ Bearer: [] }],
+    request: {
+      body: { content: { "application/json": { schema: TaskBodySchema } } },
+    },
+    responses: {
+      201: {
+        description: "Task created",
+        content: { "application/json": { schema: TaskSchema } },
+      },
+      400: {
+        description: "Validation error",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+      401: {
+        description: "Unauthorized",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+    },
+  });
+  app.openapi(createTaskRoute, async (c) => {
+    const parsed = c.req.valid("json");
     const userId = c.get("userId");
+
     const created = await database.pool.use(async (db) => {
       const [row] = await db
         .insert(tasks)
         .values({
           userId,
-          title: parsed.data.title,
-          description: parsed.data.description ?? null,
-          category: parsed.data.category,
-          status: parsed.data.status,
-          priority: parsed.data.priority,
-          dueDate: parsed.data.dueDate ?? null,
+          title: parsed.title,
+          description: parsed.description ?? null,
+          category: parsed.category,
+          status: parsed.status,
+          priority: parsed.priority,
+          dueDate: parsed.dueDate ?? null,
         })
         .returning();
       return row;
@@ -204,10 +561,32 @@ export function createApp(database: Db, options: AppOptions = {}) {
     return c.json(created, 201);
   });
 
-  app.get("/api/tasks/:id", async (c) => {
-    const parsedId = TaskIdSchema.safeParse(c.req.param("id"));
+  const getTaskRoute = createRoute({
+    method: "get",
+    path: "/api/tasks/{id}",
+    tags: ["Tasks"],
+    summary: "Get one task by id",
+    security: [{ Bearer: [] }],
+    request: { params: IdParamSchema },
+    responses: {
+      200: {
+        description: "Task found",
+        content: { "application/json": { schema: TaskSchema } },
+      },
+      401: {
+        description: "Unauthorized",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+      404: {
+        description: "Task not found",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+    },
+  });
+  app.openapi(getTaskRoute, async (c) => {
+    const parsedId = TaskIdSchema.safeParse(c.req.valid("param").id);
     if (!parsedId.success) {
-      return c.json({ error: "not found" }, 404);
+      return c.json({ error: "not found", requestId: c.get("requestId") }, 404);
     }
 
     const task = await database.pool.use(async (db) => {
@@ -218,45 +597,96 @@ export function createApp(database: Db, options: AppOptions = {}) {
       return row;
     });
 
-    return task ? c.json(task) : c.json({ error: "not found" }, 404);
+    if (!task) {
+      return c.json({ error: "not found", requestId: c.get("requestId") }, 404);
+    }
+    return c.json(task, 200);
   });
 
-  app.put("/api/tasks/:id", async (c) => {
-    const parsedId = TaskIdSchema.safeParse(c.req.param("id"));
+  const updateTaskRoute = createRoute({
+    method: "put",
+    path: "/api/tasks/{id}",
+    tags: ["Tasks"],
+    summary: "Update one task by id",
+    security: [{ Bearer: [] }],
+    request: {
+      params: IdParamSchema,
+      body: { content: { "application/json": { schema: TaskBodySchema } } },
+    },
+    responses: {
+      200: {
+        description: "Task updated",
+        content: { "application/json": { schema: TaskSchema } },
+      },
+      400: {
+        description: "Validation error",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+      401: {
+        description: "Unauthorized",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+      404: {
+        description: "Task not found",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+    },
+  });
+  app.openapi(updateTaskRoute, async (c) => {
+    const parsedId = TaskIdSchema.safeParse(c.req.valid("param").id);
     if (!parsedId.success) {
-      return c.json({ error: "not found" }, 404);
+      return c.json({ error: "not found", requestId: c.get("requestId") }, 404);
     }
-
-    const body = await c.req.json().catch(() => ({}));
-    const parsed = TaskBodySchema.safeParse(body);
-    if (!parsed.success) {
-      return c.json({ error: "validation failed", issues: parsed.error.issues }, 400);
-    }
+    const parsed = c.req.valid("json");
 
     const updated = await database.pool.use(async (db) => {
       const [row] = await db
         .update(tasks)
         .set({
-          title: parsed.data.title,
-          description: parsed.data.description ?? null,
-          category: parsed.data.category,
-          status: parsed.data.status,
-          priority: parsed.data.priority,
-          dueDate: parsed.data.dueDate ?? null,
+          title: parsed.title,
+          description: parsed.description ?? null,
+          category: parsed.category,
+          status: parsed.status,
+          priority: parsed.priority,
+          dueDate: parsed.dueDate ?? null,
         })
         .where(ownActiveTask(parsedId.data, c.get("userId")))
         .returning();
       return row;
     });
 
-    return updated ? c.json(updated) : c.json({ error: "not found" }, 404);
+    if (!updated) {
+      return c.json({ error: "not found", requestId: c.get("requestId") }, 404);
+    }
+    return c.json(updated, 200);
   });
 
-  // Bonus 2: soft delete marks deletedAt instead of removing the row.
-  app.delete("/api/tasks/:id", async (c) => {
-    const parsedId = TaskIdSchema.safeParse(c.req.param("id"));
+  const deleteTaskRoute = createRoute({
+    method: "delete",
+    path: "/api/tasks/{id}",
+    tags: ["Tasks"],
+    summary: "Soft-delete a task (Bonus 2)",
+    security: [{ Bearer: [] }],
+    request: { params: IdParamSchema },
+    responses: {
+      200: {
+        description: "Task soft-deleted",
+        content: { "application/json": { schema: z.object({ ok: z.boolean() }) } },
+      },
+      401: {
+        description: "Unauthorized",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+      404: {
+        description: "Task not found",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+    },
+  });
+  app.openapi(deleteTaskRoute, async (c) => {
+    const parsedId = TaskIdSchema.safeParse(c.req.valid("param").id);
     if (!parsedId.success) {
-      return c.json({ error: "not found" }, 404);
+      return c.json({ error: "not found", requestId: c.get("requestId") }, 404);
     }
 
     const deleted = await database.pool.use(async (db) => {
@@ -268,14 +698,38 @@ export function createApp(database: Db, options: AppOptions = {}) {
       return row;
     });
 
-    return deleted ? c.json({ ok: true }) : c.json({ error: "not found" }, 404);
+    if (!deleted) {
+      return c.json({ error: "not found", requestId: c.get("requestId") }, 404);
+    }
+    return c.json({ ok: true }, 200);
   });
 
-  // Bonus 2: restore clears deletedAt on a previously soft-deleted task.
-  app.post("/api/tasks/:id/restore", async (c) => {
-    const parsedId = TaskIdSchema.safeParse(c.req.param("id"));
+  const restoreTaskRoute = createRoute({
+    method: "post",
+    path: "/api/tasks/{id}/restore",
+    tags: ["Tasks"],
+    summary: "Restore a soft-deleted task (Bonus 2)",
+    security: [{ Bearer: [] }],
+    request: { params: IdParamSchema },
+    responses: {
+      200: {
+        description: "Task restored",
+        content: { "application/json": { schema: TaskSchema } },
+      },
+      401: {
+        description: "Unauthorized",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+      404: {
+        description: "Task not found or not deleted",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+    },
+  });
+  app.openapi(restoreTaskRoute, async (c) => {
+    const parsedId = TaskIdSchema.safeParse(c.req.valid("param").id);
     if (!parsedId.success) {
-      return c.json({ error: "not found" }, 404);
+      return c.json({ error: "not found", requestId: c.get("requestId") }, 404);
     }
 
     const restored = await database.pool.use(async (db) => {
@@ -293,13 +747,196 @@ export function createApp(database: Db, options: AppOptions = {}) {
       return row;
     });
 
-    return restored ? c.json(restored) : c.json({ error: "not found" }, 404);
+    if (!restored) {
+      return c.json({ error: "not found", requestId: c.get("requestId") }, 404);
+    }
+    return c.json(restored, 200);
   });
 
-  app.notFound((c) => c.json({ error: "not found" }, 404));
+  // Bonus 12: upload an image attachment (PNG/JPEG, <= 1 MB) under a UUID filename.
+  const uploadAttachmentRoute = createRoute({
+    method: "post",
+    path: "/api/tasks/{id}/attachment",
+    tags: ["Tasks"],
+    summary: "Upload a PNG or JPEG attachment (max 1 MB) for a task (Bonus 12)",
+    security: [{ Bearer: [] }],
+    request: { params: IdParamSchema },
+    responses: {
+      200: {
+        description: "Attachment saved",
+        content: { "application/json": { schema: TaskSchema } },
+      },
+      400: {
+        description: "Missing file field",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+      401: {
+        description: "Unauthorized",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+      404: {
+        description: "Task not found",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+      413: {
+        description: "File larger than 1 MB",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+      415: {
+        description: "Unsupported media type",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+    },
+  });
+  app.openapi(uploadAttachmentRoute, async (c) => {
+    const parsedId = TaskIdSchema.safeParse(c.req.valid("param").id);
+    if (!parsedId.success) {
+      return c.json({ error: "not found", requestId: c.get("requestId") }, 404);
+    }
+
+    const userId = c.get("userId");
+    const existing = await database.pool.use(async (db) => {
+      const [row] = await db
+        .select()
+        .from(tasks)
+        .where(ownActiveTask(parsedId.data, userId));
+      return row;
+    });
+    if (!existing) {
+      return c.json({ error: "not found", requestId: c.get("requestId") }, 404);
+    }
+
+    const body = await c.req.parseBody().catch(() => ({} as Record<string, unknown>));
+    const file = body["file"];
+    if (!(file instanceof File)) {
+      return c.json({ error: "file required", requestId: c.get("requestId") }, 400);
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      return c.json(
+        { error: "file too large (max 1 MB)", requestId: c.get("requestId") },
+        413,
+      );
+    }
+    const ext = ALLOWED_MIME_TYPES[file.type];
+    if (!ext) {
+      return c.json(
+        {
+          error: "type not allowed (use image/png or image/jpeg)",
+          requestId: c.get("requestId"),
+        },
+        415,
+      );
+    }
+
+    await Deno.mkdir(baseConfig.UPLOAD_DIR, { recursive: true });
+    const filename = `${crypto.randomUUID()}.${ext}`;
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    await Deno.writeFile(`${baseConfig.UPLOAD_DIR}/${filename}`, bytes);
+
+    const updated = await database.pool.use(async (db) => {
+      const [row] = await db
+        .update(tasks)
+        .set({ attachment: filename, attachmentType: file.type })
+        .where(ownActiveTask(parsedId.data, userId))
+        .returning();
+      return row;
+    });
+
+    if (!updated) {
+      return c.json({ error: "not found", requestId: c.get("requestId") }, 404);
+    }
+    return c.json(updated, 200);
+  });
+
+  const downloadAttachmentRoute = createRoute({
+    method: "get",
+    path: "/api/tasks/{id}/attachment",
+    tags: ["Tasks"],
+    summary: "Download the image attachment of a task (owner only — Bonus 12)",
+    security: [{ Bearer: [] }],
+    request: { params: IdParamSchema },
+    responses: {
+      200: {
+        description: "Raw image bytes",
+      },
+      401: {
+        description: "Unauthorized",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+      404: {
+        description: "Task or attachment not found",
+        content: { "application/json": { schema: ErrorSchema } },
+      },
+    },
+  });
+  app.openapi(downloadAttachmentRoute, async (c) => {
+    const parsedId = TaskIdSchema.safeParse(c.req.valid("param").id);
+    if (!parsedId.success) {
+      return c.json({ error: "not found", requestId: c.get("requestId") }, 404);
+    }
+
+    const task = await database.pool.use(async (db) => {
+      const [row] = await db
+        .select()
+        .from(tasks)
+        .where(ownActiveTask(parsedId.data, c.get("userId")));
+      return row;
+    });
+    if (!task || !task.attachment) {
+      return c.json({ error: "not found", requestId: c.get("requestId") }, 404);
+    }
+
+    let bytes: Uint8Array;
+    try {
+      bytes = await Deno.readFile(`${baseConfig.UPLOAD_DIR}/${task.attachment}`);
+    } catch {
+      return c.json({ error: "not found", requestId: c.get("requestId") }, 404);
+    }
+
+    return new Response(new Uint8Array(bytes), {
+      status: 200,
+      headers: {
+        "content-type": task.attachmentType ?? "application/octet-stream",
+      },
+    });
+  });
+
+  app.doc("/openapi.json", {
+    openapi: "3.0.0",
+    info: {
+      title: "Tasks API",
+      version: "1.0.0",
+      description:
+        "MIS 233 Assignment 5 Tasks API built with Deno 2, Hono, Drizzle, SQLite, Zod, and OpenAPI.",
+    },
+  });
+
+  app.get("/docs", (c) => c.html(SWAGGER_HTML));
+
+  app.notFound((c) => c.json({ error: "not found", requestId: c.get("requestId") }, 404));
   app.onError((err, c) => {
+    if (err instanceof HTTPException && err.status === 400) {
+      return c.json(
+        {
+          error: "validation failed",
+          issues: [{ path: [], message: err.message }],
+          requestId: c.get("requestId"),
+        },
+        400,
+      );
+    }
+    if (err instanceof SyntaxError) {
+      return c.json(
+        {
+          error: "validation failed",
+          issues: [{ path: [], message: "Invalid JSON body" }],
+          requestId: c.get("requestId"),
+        },
+        400,
+      );
+    }
     console.error(err);
-    return c.json({ error: "internal error" }, 500);
+    return c.json({ error: "internal error", requestId: c.get("requestId") }, 500);
   });
 
   return app;

@@ -15,6 +15,13 @@
       "when": 1795858663992,
       "tag": "0001_ordinary_black_tom",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1795858947135,
+      "tag": "0002_short_nova",
+      "breakpoints": true
     }
   ]
 }
