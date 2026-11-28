@@ -1,6 +1,8 @@
-// STUDENT NAME, STUDENT NUMBER
+// Fatıma Sevde Türker, 2024502066
 import { createApp } from "../src/app.ts";
 import { createDb, migrate } from "../src/db.ts";
+
+export type TestApp = ReturnType<typeof createApp>;
 
 /**
  * Every test gets a fresh, empty database in its own temporary file.
@@ -12,4 +14,41 @@ export async function freshApp() {
   const db = createDb(`file:${file}`);
   await migrate(db);
   return createApp(db);
+}
+
+/** Register a user and return their auth token. */
+export async function registerAndLogin(
+  app: TestApp,
+  email: string,
+  password = "password123",
+): Promise<string> {
+  await app.request("/auth/register", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+  const res = await app.request("/auth/login", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+  const body = await res.json();
+  return body.token;
+}
+
+/** Create a task for a logged-in user and return the parsed JSON response. */
+export async function createTask(
+  app: TestApp,
+  token: string,
+  payload: Record<string, unknown>,
+) {
+  const res = await app.request("/api/tasks", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  return { res, body: await res.json() };
 }

@@ -1,4 +1,4 @@
-// STUDENT NAME, STUDENT NUMBER
+// Fatıma Sevde Türker, 2024502066
 import { createApp } from "./app.ts";
 import { createDb, migrate } from "./db.ts";
 
